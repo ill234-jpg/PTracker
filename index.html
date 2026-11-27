@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cycle tracker</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <!-- Sign in / create account -->
+  <section id="auth" class="lock" hidden>
+    <h1>Cycle tracker</h1>
+    <form id="authForm">
+      <p id="authMessage" class="hint"></p>
+      <label>Username
+        <input type="text" id="username" autocomplete="username" autocapitalize="none" spellcheck="false">
+      </label>
+      <label>Passcode
+        <input type="password" id="passcode" autocomplete="current-password">
+      </label>
+      <label id="confirmWrap" hidden>Confirm passcode
+        <input type="password" id="passcodeConfirm" autocomplete="new-password">
+      </label>
+      <p id="authError" class="error" role="alert"></p>
+      <button type="submit" id="authSubmit">Sign in</button>
+    </form>
+    <div class="auth-links">
+      <button type="button" id="switchModeBtn" class="link"></button>
+      <button type="button" id="forgotBtn" class="link">Forgot the passcode?</button>
+    </div>
+  </section>
+
+  <!-- The app itself, shown after signing in -->
+  <main id="app" hidden>
+    <header class="top">
+      <h1>Cycle tracker</h1>
+      <p class="who">Signed in as <strong id="whoami"></strong></p>
+    </header>
+
+    <div class="tabs" role="tablist" aria-label="Sections">
+      <button type="button" role="tab" id="tab-tracker" data-tab="tracker"
+              aria-controls="panel-tracker" aria-selected="true">Tracker</button>
+      <button type="button" role="tab" id="tab-account" data-tab="account"
+              aria-controls="panel-account" aria-selected="false" tabindex="-1">Account</button>
+    </div>
+
+    <!-- Tab 1: Tracker -->
+    <div id="panel-tracker" role="tabpanel" aria-labelledby="tab-tracker">
+      <section aria-labelledby="peopleTitle">
+        <h2 id="peopleTitle">People</h2>
+        <ul id="peopleList" class="people"></ul>
+        <form id="addPersonForm" class="row">
+          <input type="text" id="personName" maxlength="30" autocomplete="off"
+                 placeholder="Add a person" aria-label="Name of the person to add">
+          <button type="submit">Add person</button>
+        </form>
+        <p id="personError" class="error" role="alert"></p>
+      </section>
+
+      <div id="personArea" hidden>
+        <section class="panel">
+          <h2 id="personTitle"></h2>
+          <div id="today" aria-live="polite"></div>
+        </section>
+
+        <section class="panel">
+          <h2>Log a period</h2>
+          <p class="hint">Add the first day of each period. Once two or more are saved, predictions use the average cycle length.</p>
+          <div class="row">
+            <input type="date" id="startDate" aria-label="First day of period">
+            <button id="addBtn" type="button">Save period</button>
+          </div>
+          <p id="formError" class="error" role="alert"></p>
+          <ul id="history"></ul>
+        </section>
+
+        <section class="panel">
+          <h2>Settings for this person</h2>
+          <div class="fields">
+            <label>Cycle length (days)
+              <input type="number" id="cycleLength" min="20" max="45" inputmode="numeric">
+            </label>
+            <label>Period length (days)
+              <input type="number" id="periodLength" min="1" max="10" inputmode="numeric">
+            </label>
+          </div>
+          <p id="cycleHint" class="hint"></p>
+          <div class="stack">
+            <label>Name
+              <input type="text" id="renameInput" maxlength="30" autocomplete="off">
+            </label>
+            <p id="renameError" class="error" role="alert"></p>
+            <button type="button" id="removePersonBtn" class="danger">Remove this person</button>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <!-- Tab 2: Account -->
+    <div id="panel-account" role="tabpanel" aria-labelledby="tab-account" hidden>
+      <section class="panel">
+        <h2>Profile</h2>
+        <p>Username: <strong id="accountName"></strong></p>
+        <button type="button" id="signOutBtn">Sign out</button>
+      </section>
+
+      <section class="panel">
+        <h2>Change passcode</h2>
+        <form id="changeForm" class="stack">
+          <label>Current passcode
+            <input type="password" id="curPass" autocomplete="current-password">
+          </label>
+          <label>New passcode
+            <input type="password" id="newPass" autocomplete="new-password">
+          </label>
+          <label>Confirm new passcode
+            <input type="password" id="newPassConfirm" autocomplete="new-password">
+          </label>
+          <p id="changeMsg" class="error" role="alert"></p>
+          <button type="submit">Change passcode</button>
+        </form>
+      </section>
+
+      <section class="panel">
+        <h2>Delete account</h2>
+        <p class="hint">Permanently erases this account's saved periods and settings from this device.</p>
+        <button type="button" id="deleteBtn" class="danger">Delete account</button>
+      </section>
+    </div>
+
+    <p class="footnote">Predictions are estimates based on averages. They are not medical advice and not a method of birth control. Everything is stored only in this browser on this device. Accounts keep each person's data separate, but they do not encrypt it.</p>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
