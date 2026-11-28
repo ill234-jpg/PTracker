@@ -279,19 +279,29 @@ function sortedStarts(p) {
   return [...p.starts].sort(); // ISO strings sort in date order
 }
 
-// Mean of ALL completed cycles (the gaps between logged period starts).
-// Returns null until a second period is saved, so the first cycle uses the
-// starting value (28 days by default).
+// Mean of the most recent completed cycles (the gaps between logged period
+// starts), looking at the last RECENT_CYCLES at most. Returns null until a
+// second period is saved, so the first cycle uses the starting value
+// (28 days by default).
+const RECENT_CYCLES = 6;
+
 function meanCycle(p) {
   const starts = sortedStarts(p);
   if (starts.length < 2) return null;
 
-  let total = 0;
+  const gaps = [];
   for (let i = 1; i < starts.length; i++) {
-    total += diffDays(parseDate(starts[i - 1]), parseDate(starts[i]));
+    gaps.push(diffDays(parseDate(starts[i - 1]), parseDate(starts[i])));
   }
-  const count = starts.length - 1;
-  return { mean: total / count, count };
+  const recent = gaps.slice(-RECENT_CYCLES);
+  const mean = recent.reduce((sum, g) => sum + g, 0) / recent.length;
+  return { mean, count: recent.length, total: gaps.length };
+}
+
+// "the last 6 cycles" once there are more than 6, otherwise "3 saved cycles"
+function basisText(count, total) {
+  if (count < total) return `the last ${count} cycles`;
+  return `${count} saved ${count === 1 ? "cycle" : "cycles"}`;
 }
 
 // Predictions work in whole days, so the mean is rounded (and kept in a sane range)
@@ -342,6 +352,7 @@ function getCycleInfo(p) {
     phases,
     mean: m ? m.mean : null,
     cycleCount: m ? m.count : 0,
+    cycleTotal: m ? m.total : 0,
   };
 }
 
@@ -462,8 +473,7 @@ function averageText(info) {
   if (info.mean === null) {
     return `${info.cycleLength} days<span class="until">starting value until a second period is saved</span>`;
   }
-  const plural = info.cycleCount === 1 ? "cycle" : "cycles";
-  return `${niceNumber(info.mean)} days<span class="until">mean of ${info.cycleCount} saved ${plural}</span>`;
+  return `${niceNumber(info.mean)} days<span class="until">mean of ${basisText(info.cycleCount, info.cycleTotal)}</span>`;
 }
 
 function renderToday(p) {
@@ -560,7 +570,7 @@ function renderSettings(p) {
 
   if (m !== null) {
     cycleInput.disabled = true;
-    hint.textContent = `Predictions use the mean of ${m.count} saved ${m.count === 1 ? "cycle" : "cycles"} (${niceNumber(m.mean)} days). The cycle length box only applies until a second period is saved.`;
+    hint.textContent = `Predictions use the mean of ${basisText(m.count, m.total)} (${niceNumber(m.mean)} days). The cycle length box only applies until a second period is saved.`;
   } else {
     cycleInput.disabled = false;
     hint.textContent = "The first cycle uses this starting value. Once a second period is saved, predictions switch to the mean of the saved cycles.";
