@@ -1,16 +1,16 @@
 // ======================================================================
 // Cycle tracker: accounts, tabs, several people per account, and cycle
-// predictions. Everything is stored locally in this browser (localStorage).
-// Nothing is sent anywhere.
+// predictions. Everything is stored locally in this browser (localStorage),
+// and each account's data is encrypted with its passcode. Nothing is sent
+// anywhere.
 // ======================================================================
 
 // ---------- Basics ----------
 
 const USERS_KEY = "cycleTrackerUsers";
-const SESSION_KEY = "cycleTrackerSession";
 const LEGACY_DATA_KEY = "cycleTrackerData"; // from the earliest single-user version
 const LEGACY_AUTH_KEY = "cycleTrackerAuth";
-const MIN_PASSCODE = 4;
+const MIN_PASSCODE = 8;
 const MAX_NAME = 30;
 const USERNAME_PATTERN = /^[A-Za-z0-9._-]{3,20}$/;
 
@@ -71,22 +71,32 @@ function cleanData(saved) {
 }
 
 // ---------- Accounts storage ----------
-// Accounts live in one list: [{ key, name, salt, hash, data }].
+// Accounts live in one list. Each account is:
+//   { key, name, kdf: { salt, iterations }, vault: { iv, data } }
 // "key" is the lowercase username, so "Mia" and "mia" are the same account.
+// Everything else the app knows (people, their names, dates, settings) is
+// inside "vault", which is AES-GCM encrypted with a key derived from the
+// passcode. The passcode itself is never stored anywhere.
+// Accounts made by older versions stored { salt, hash, data } in plain text
+// instead; they are upgraded to this format the first time they sign in.
+
+function isValidUser(u) {
+  if (!u || typeof u.key !== "string" || typeof u.name !== "string") return false;
+  const encrypted =
+    u.kdf &&
+    typeof u.kdf.salt === "string" &&
+    Number.isInteger(u.kdf.iterations) &&
+    u.vault &&
+    typeof u.vault.iv === "string" &&
+    typeof u.vault.data === "string";
+  const older = typeof u.salt === "string" && typeof u.hash === "string";
+  return Boolean(encrypted || older);
+}
 
 function loadUsers() {
   try {
     const parsed = JSON.parse(localStorage.getItem(USERS_KEY));
-    if (Array.isArray(parsed)) {
-      return parsed.filter(
-        (u) =>
-          u &&
-          typeof u.key === "string" &&
-          typeof u.name === "string" &&
-          typeof u.salt === "string" &&
-          typeof u.hash === "string"
-      );
-    }
+    if (Array.isArray(parsed)) return parsed.filter(isValidUser);
   } catch (err) {
     // fall through: treat as no accounts
   }
@@ -108,8 +118,12 @@ function findUser(users, name) {
   return users.find((u) => u.key === key) || null;
 }
 
-// The signed-in account for this browser tab
-let currentKey = null;
+// The signed-in account for this browser tab. The encryption key lives only in
+// this tab's memory: it is never written to storage, so a refresh or closing
+// the tab signs you out.
+let currentKey = null; // lowercase username
+let currentCryptoKey = null; // AES key (non-extractable)
+let currentSalt = null; // which passcode version the key belongs to
 let state = freshData();
 let selectedId = null; // which person is open; kept per tab, not saved
 
@@ -126,16 +140,6 @@ function ensureSelection() {
 function nameTaken(name, exceptId) {
   const lower = name.toLowerCase();
   return state.people.some((p) => p.id !== exceptId && p.name.toLowerCase() === lower);
-}
-
-function saveState() {
-  // Re-read the list right before writing, so a second tab signed in as a
-  // different person never loses changes when this tab saves.
-  const users = loadUsers();
-  const user = users.find((u) => u.key === currentKey);
-  if (!user) return;
-  user.data = state;
-  writeUsers(users);
 }
 
 function readLegacyData() {
@@ -156,8 +160,12 @@ function clearLegacyData() {
   }
 }
 
-// ---------- Passcode hashing ----------
-// The passcode is never stored, only a salted PBKDF2 hash of it.
+// ---------- Encryption ----------
+// Passcode -> AES-256 key with PBKDF2 (slow on purpose, to make guessing hard).
+// Data is encrypted with AES-GCM, which also detects tampering or a wrong key.
+
+const KDF_ITERATIONS = 600000;
+const LEGACY_ITERATIONS = 150000; // only used to check older accounts once
 
 function bytesToHex(bytes) {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
@@ -167,8 +175,58 @@ function hexToBytes(hex) {
   return new Uint8Array(hex.match(/.{2}/g).map((h) => parseInt(h, 16)));
 }
 
-async function hashPasscode(passcode, saltBytes) {
-  const keyMaterial = await crypto.subtle.importKey(
+function newKdf() {
+  return {
+    salt: bytesToHex(crypto.getRandomValues(new Uint8Array(16))),
+    iterations: KDF_ITERATIONS,
+  };
+}
+
+async function deriveKey(passcode, saltBytes, iterations) {
+  const material = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(passcode),
+    "PBKDF2",
+    false,
+    ["deriveKey"]
+  );
+  return crypto.subtle.deriveKey(
+    { name: "PBKDF2", salt: saltBytes, iterations, hash: "SHA-256" },
+    material,
+    { name: "AES-GCM", length: 256 },
+    false, // not extractable: the raw key can never be read back out
+    ["encrypt", "decrypt"]
+  );
+}
+
+// The username is bound in as "additional data", so one account's vault can't
+// be copied into another account and still decrypt.
+async function encryptData(cryptoKey, data, userKey) {
+  const iv = crypto.getRandomValues(new Uint8Array(12)); // fresh for every save
+  const cipher = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv, additionalData: new TextEncoder().encode(userKey) },
+    cryptoKey,
+    new TextEncoder().encode(JSON.stringify(data))
+  );
+  return { iv: bytesToHex(iv), data: bytesToHex(new Uint8Array(cipher)) };
+}
+
+async function decryptData(cryptoKey, vault, userKey) {
+  const plain = await crypto.subtle.decrypt(
+    {
+      name: "AES-GCM",
+      iv: hexToBytes(vault.iv),
+      additionalData: new TextEncoder().encode(userKey),
+    },
+    cryptoKey,
+    hexToBytes(vault.data)
+  );
+  return JSON.parse(new TextDecoder().decode(plain));
+}
+
+// Old accounts only: the previous version checked a salted hash of the passcode
+async function legacyHash(passcode, saltBytes) {
+  const material = await crypto.subtle.importKey(
     "raw",
     new TextEncoder().encode(passcode),
     "PBKDF2",
@@ -176,65 +234,101 @@ async function hashPasscode(passcode, saltBytes) {
     ["deriveBits"]
   );
   const bits = await crypto.subtle.deriveBits(
-    { name: "PBKDF2", salt: saltBytes, iterations: 150000, hash: "SHA-256" },
-    keyMaterial,
+    { name: "PBKDF2", salt: saltBytes, iterations: LEGACY_ITERATIONS, hash: "SHA-256" },
+    material,
     256
   );
   return bytesToHex(new Uint8Array(bits));
 }
 
-async function checkPasscode(user, passcode) {
-  const hash = await hashPasscode(passcode, hexToBytes(user.salt));
-  return hash === user.hash;
+// Turn an old plain-text account into an encrypted one
+async function upgradeAccount(oldUser, passcode) {
+  const data = cleanData(oldUser.data);
+  const kdf = newKdf();
+  const cryptoKey = await deriveKey(passcode, hexToBytes(kdf.salt), kdf.iterations);
+  const vault = await encryptData(cryptoKey, data, oldUser.key);
+
+  const users = loadUsers();
+  const target = users.find((u) => u.key === oldUser.key);
+  if (!target) throw new Error("storage");
+  delete target.salt;
+  delete target.hash;
+  delete target.data;
+  target.kdf = kdf;
+  target.vault = vault;
+  if (!writeUsers(users)) throw new Error("storage");
+
+  return { cryptoKey, data, salt: kdf.salt };
+}
+
+// Try a passcode on an account. Returns { cryptoKey, data, salt }, or null if
+// the passcode is wrong. A wrong passcode simply fails to decrypt.
+async function openAccount(user, passcode) {
+  if (user.vault && user.kdf) {
+    const cryptoKey = await deriveKey(passcode, hexToBytes(user.kdf.salt), user.kdf.iterations);
+    try {
+      const data = cleanData(await decryptData(cryptoKey, user.vault, user.key));
+      return { cryptoKey, data, salt: user.kdf.salt };
+    } catch (err) {
+      return null;
+    }
+  }
+
+  const hash = await legacyHash(passcode, hexToBytes(user.salt));
+  if (hash !== user.hash) return null;
+  return upgradeAccount(user, passcode);
 }
 
 async function createAccount(name, passcode) {
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const hash = await hashPasscode(passcode, salt);
-
-  const users = loadUsers();
-  if (findUser(users, name)) return null; // username taken
-
-  const user = {
-    key: name.toLowerCase(),
-    name,
-    salt: bytesToHex(salt),
-    hash,
-    data: freshData(),
-  };
+  if (findUser(loadUsers(), name)) return null; // username taken
 
   // The first account adopts anything saved by the earliest single-user version
-  const adoptLegacy = users.length === 0;
+  const adoptLegacy = loadUsers().length === 0;
+  let data = freshData();
   if (adoptLegacy) {
     const legacy = readLegacyData();
-    if (legacy) user.data = legacy;
+    if (legacy) data = legacy;
   }
 
-  users.push(user);
+  const key = name.toLowerCase();
+  const kdf = newKdf();
+  const cryptoKey = await deriveKey(passcode, hexToBytes(kdf.salt), kdf.iterations);
+  const vault = await encryptData(cryptoKey, data, key);
+
+  const users = loadUsers(); // read again: the steps above take a moment
+  if (findUser(users, name)) return null;
+  users.push({ key, name, kdf, vault });
   if (!writeUsers(users)) throw new Error("storage");
   if (adoptLegacy) clearLegacyData();
-  return user;
+
+  return { key, name, cryptoKey, data, salt: kdf.salt };
 }
 
-// "Signed in" lasts until this tab is closed
-function getSession() {
-  try {
-    return sessionStorage.getItem(SESSION_KEY);
-  } catch (err) {
-    return null;
-  }
-}
+// Saving: encrypt a snapshot of the data and write it. Saves run one at a time,
+// in order, so a slow one can never overwrite a newer one.
+let saveChain = Promise.resolve();
 
-function setSession(key) {
-  try {
-    if (key) {
-      sessionStorage.setItem(SESSION_KEY, key);
-    } else {
-      sessionStorage.removeItem(SESSION_KEY);
+function saveState() {
+  if (!currentKey || !currentCryptoKey) return;
+  const userKey = currentKey;
+  const cryptoKey = currentCryptoKey;
+  const salt = currentSalt;
+  const snapshot = JSON.parse(JSON.stringify(state));
+
+  saveChain = saveChain.then(async () => {
+    try {
+      const vault = await encryptData(cryptoKey, snapshot, userKey);
+      const users = loadUsers();
+      const user = users.find((u) => u.key === userKey);
+      // Skip if the account is gone or its passcode changed in another tab.
+      // Writing with an out-of-date key would make the data unreadable.
+      if (!user || !user.vault || !user.kdf || user.kdf.salt !== salt) return;
+      user.vault = vault;
+      writeUsers(users);
+    } catch (err) {
+      console.error("Could not save:", err);
     }
-  } catch (err) {
-    // ignore: sign-in still works for this page load
-  }
+  });
 }
 
 // ---------- Date helpers ----------
@@ -772,6 +866,7 @@ const passInput = document.getElementById("passcode");
 const confirmInput = document.getElementById("passcodeConfirm");
 const switchModeBtn = document.getElementById("switchModeBtn");
 const forgotBtn = document.getElementById("forgotBtn");
+const noticeEl = document.getElementById("notice");
 
 let authMode = "signin"; // "signin" or "create"
 
@@ -783,52 +878,69 @@ function hasLegacyData() {
   }
 }
 
+function authLabel() {
+  return authMode === "create" ? "Create account" : "Sign in";
+}
+
+// Key derivation is deliberately slow, so show that something is happening
+function setBusy(busy) {
+  authSubmit.disabled = busy;
+  authSubmit.textContent = busy ? "Working\u2026" : authLabel();
+}
+
 function showAuth(mode) {
   authMode = mode;
   appEl.hidden = true;
   authEl.hidden = false;
   authForm.reset();
   authError.textContent = "";
+  setBusy(false);
 
   const creating = mode === "create";
   if (!creating) {
-    authMessage.textContent = "Sign in to see your tracker.";
-  } else if (loadUsers().length === 0 && hasLegacyData()) {
-    authMessage.textContent = "Create an account. The periods you saved earlier will be added to it.";
+    authMessage.textContent = "Sign in to unlock your tracker.";
   } else {
-    authMessage.textContent = "Create an account. Each account has its own passcode and its own list of people.";
+    const adopt = loadUsers().length === 0 && hasLegacyData();
+    authMessage.textContent =
+      (adopt ? "Create an account. The periods you saved earlier will be added to it. " : "Create an account. ") +
+      "Your data is encrypted with the passcode, so if it is forgotten the data cannot be recovered.";
   }
 
   confirmWrap.hidden = !creating;
   passInput.autocomplete = creating ? "new-password" : "current-password";
-  authSubmit.textContent = creating ? "Create account" : "Sign in";
   switchModeBtn.textContent = creating ? "Already have an account? Sign in" : "New here? Create an account";
   forgotBtn.hidden = creating;
   usernameInput.focus();
 }
 
-function signIn(user) {
-  currentKey = user.key;
-  state = cleanData(user.data);
+// account = { key, name, cryptoKey, data, salt }
+function signIn(account, weakPasscode) {
+  currentKey = account.key;
+  currentCryptoKey = account.cryptoKey;
+  currentSalt = account.salt;
+  state = account.data;
   selectedId = null;
   ensureSelection();
-  setSession(user.key);
 
-  document.getElementById("whoami").textContent = user.name;
-  document.getElementById("accountName").textContent = user.name;
+  document.getElementById("whoami").textContent = account.name;
+  document.getElementById("accountName").textContent = account.name;
+  noticeEl.hidden = !weakPasscode;
   authForm.reset();
   authEl.hidden = true;
   appEl.hidden = false;
 
   dateInput.max = toISO(today());
   clearTrackerMessages();
+  changeForm.reset();
+  setChangeMessage("", false);
   selectTab("tracker");
   render();
 }
 
-function signOut() {
-  setSession(null);
+function signOut(message) {
   currentKey = null;
+  currentCryptoKey = null; // the key is gone from memory
+  currentSalt = null;
   state = freshData();
   selectedId = null;
 
@@ -839,50 +951,59 @@ function signOut() {
   document.getElementById("personTitle").textContent = "";
 
   showAuth(loadUsers().length > 0 ? "signin" : "create");
+  if (message) authMessage.textContent = message;
 }
 
 authForm.addEventListener("submit", async (event) => {
   event.preventDefault();
+  if (authSubmit.disabled) return;
   authError.textContent = "";
   const name = usernameInput.value.trim();
   const passcode = passInput.value;
 
+  if (authMode === "create") {
+    if (!USERNAME_PATTERN.test(name)) {
+      authError.textContent = "Usernames are 3 to 20 characters: letters, numbers, dots, dashes or underscores.";
+      return;
+    }
+    if (passcode.length < MIN_PASSCODE) {
+      authError.textContent = `Use a passcode of at least ${MIN_PASSCODE} characters. A few random words work well.`;
+      return;
+    }
+    if (passcode !== confirmInput.value) {
+      authError.textContent = "The two passcodes don't match.";
+      return;
+    }
+  }
+
+  setBusy(true);
   try {
     if (authMode === "create") {
-      if (!USERNAME_PATTERN.test(name)) {
-        authError.textContent = "Usernames are 3 to 20 characters: letters, numbers, dots, dashes or underscores.";
-        return;
-      }
-      if (passcode.length < MIN_PASSCODE) {
-        authError.textContent = `Use a passcode of at least ${MIN_PASSCODE} characters.`;
-        return;
-      }
-      if (passcode !== confirmInput.value) {
-        authError.textContent = "The two passcodes don't match.";
-        return;
-      }
-      const user = await createAccount(name, passcode);
-      if (!user) {
+      const account = await createAccount(name, passcode);
+      if (!account) {
         authError.textContent = "That username is taken. Pick another.";
         return;
       }
-      signIn(user);
+      signIn(account, false);
     } else {
       const user = findUser(loadUsers(), name);
-      const ok = user ? await checkPasscode(user, passcode) : false;
-      if (!ok) {
+      const opened = user ? await openAccount(user, passcode) : null;
+      if (!opened) {
         authError.textContent = "Wrong username or passcode. Try again.";
         passInput.value = "";
         passInput.focus();
         return;
       }
-      signIn(user);
+      // Accounts made with the old 4-character minimum get a reminder to change it
+      signIn({ key: user.key, name: user.name, ...opened }, passcode.length < MIN_PASSCODE);
     }
   } catch (err) {
     authError.textContent =
       err && err.message === "storage"
         ? "Could not save the account. Check that the browser allows local storage."
         : "Could not check the passcode. Open the app from localhost (Live Server) or https and try again.";
+  } finally {
+    setBusy(false);
   }
 });
 
@@ -903,7 +1024,7 @@ forgotBtn.addEventListener("click", () => {
     return;
   }
   const sure = confirm(
-    `This deletes the account "${user.name}" and everything saved in it from this device. It can't be undone. Continue?`
+    `Without the passcode the data in "${user.name}" cannot be read, so the only option is to delete the account and everything saved in it from this device. It can't be undone. Delete it?`
   );
   if (!sure) return;
 
@@ -922,7 +1043,7 @@ function setChangeMessage(text, ok) {
   changeMsg.classList.toggle("ok", ok);
 }
 
-document.getElementById("signOutBtn").addEventListener("click", signOut);
+document.getElementById("signOutBtn").addEventListener("click", () => signOut());
 
 changeForm.addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -932,39 +1053,47 @@ changeForm.addEventListener("submit", async (event) => {
   const next = document.getElementById("newPass").value;
   const confirmNext = document.getElementById("newPassConfirm").value;
 
+  if (next.length < MIN_PASSCODE) {
+    setChangeMessage(`Use a passcode of at least ${MIN_PASSCODE} characters. A few random words work well.`, false);
+    return;
+  }
+  if (next !== confirmNext) {
+    setChangeMessage("The two new passcodes don't match.", false);
+    return;
+  }
+
   try {
+    await saveChain; // let any pending save finish first
     const user = loadUsers().find((u) => u.key === currentKey);
-    if (!user) {
+    if (!user || !user.kdf || user.kdf.salt !== currentSalt) {
       signOut();
       return;
     }
-    if (!(await checkPasscode(user, current))) {
+    if (!(await openAccount(user, current))) {
       setChangeMessage("The current passcode is wrong.", false);
       return;
     }
-    if (next.length < MIN_PASSCODE) {
-      setChangeMessage(`Use a passcode of at least ${MIN_PASSCODE} characters.`, false);
-      return;
-    }
-    if (next !== confirmNext) {
-      setChangeMessage("The two new passcodes don't match.", false);
-      return;
-    }
 
-    const salt = crypto.getRandomValues(new Uint8Array(16));
-    const hash = await hashPasscode(next, salt);
+    // Re-encrypt everything under a key made from the new passcode
+    const kdf = newKdf();
+    const cryptoKey = await deriveKey(next, hexToBytes(kdf.salt), kdf.iterations);
+    const vault = await encryptData(cryptoKey, JSON.parse(JSON.stringify(state)), currentKey);
 
     // Re-read before writing, in case another tab changed something meanwhile
     const users = loadUsers();
     const fresh = users.find((u) => u.key === currentKey);
-    if (!fresh) {
+    if (!fresh || !fresh.kdf || fresh.kdf.salt !== currentSalt) {
       signOut();
       return;
     }
-    fresh.salt = bytesToHex(salt);
-    fresh.hash = hash;
-    writeUsers(users);
+    fresh.kdf = kdf;
+    fresh.vault = vault;
+    if (!writeUsers(users)) throw new Error("storage");
 
+    currentCryptoKey = cryptoKey;
+    currentSalt = kdf.salt;
+    saveState(); // covers any edit made while this was running
+    noticeEl.hidden = true;
     changeForm.reset();
     setChangeMessage("Passcode changed.", true);
   } catch (err) {
@@ -989,16 +1118,32 @@ document.getElementById("deleteBtn").addEventListener("click", () => {
 
 // ---------- Staying in sync across tabs ----------
 // Several accounts can be signed in at once in different browser tabs. If
-// another tab changes this account (or deletes it), pick that up.
+// another tab changes this account (or deletes it), pick that up. This tab
+// decrypts the new data with its own key; no passcode is needed again.
 
-function refreshFromStorage() {
+async function refreshFromStorage() {
   if (!currentKey) return;
+  await saveChain; // let our own pending save land first
+  if (!currentKey) return; // signed out while waiting
+
   const user = loadUsers().find((u) => u.key === currentKey);
   if (!user) {
     signOut();
     return;
   }
-  state = cleanData(user.data);
+  if (!user.vault || !user.kdf || user.kdf.salt !== currentSalt) {
+    signOut("The passcode for this account was changed in another tab. Sign in again.");
+    return;
+  }
+
+  try {
+    state = cleanData(await decryptData(currentCryptoKey, user.vault, currentKey));
+  } catch (err) {
+    signOut("Could not read this account's data. Sign in again.");
+    return;
+  }
+  if (!currentKey) return;
+
   dateInput.max = toISO(today());
   render(); // keeps the open person if they still exist
 }
@@ -1013,17 +1158,6 @@ document.addEventListener("visibilitychange", () => {
 });
 
 // ---------- Start ----------
+// The encryption key is never stored, so every page load starts at the sign-in screen.
 
-function start() {
-  const users = loadUsers();
-  const sessionKey = getSession();
-  const user = sessionKey ? users.find((u) => u.key === sessionKey) : null;
-
-  if (user) {
-    signIn(user);
-  } else {
-    showAuth(users.length > 0 ? "signin" : "create");
-  }
-}
-
-start();
+showAuth(loadUsers().length > 0 ? "signin" : "create");

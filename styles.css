@@ -426,3 +426,11 @@ button.danger {
 .facts .wide {
   grid-column: 1 / -1;
 }
+
+.notice {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border-left: 3px solid var(--follicular);
+  background: var(--surface);
+  font-size: 0.9rem;
+}

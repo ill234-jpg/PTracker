@@ -37,6 +37,8 @@
       <p class="who">Signed in as <strong id="whoami"></strong></p>
     </header>
 
+    <p id="notice" class="notice" role="status" hidden>Your passcode is shorter than 8 characters, so it is easy to guess. Change it in the Account tab to protect your data properly.</p>
+
     <div class="tabs" role="tablist" aria-label="Sections">
       <button type="button" role="tab" id="tab-tracker" data-tab="tracker"
               aria-controls="panel-tracker" aria-selected="true">Tracker</button>
@@ -106,6 +108,7 @@
 
       <section class="panel">
         <h2>Change passcode</h2>
+        <p class="hint">Your data is encrypted with this passcode. If it is forgotten, the data cannot be recovered.</p>
         <form id="changeForm" class="stack">
           <label>Current passcode
             <input type="password" id="curPass" autocomplete="current-password">
@@ -128,7 +131,7 @@
       </section>
     </div>
 
-    <p class="footnote">Predictions are estimates based on averages. They are not medical advice and not a method of birth control. Everything is stored only in this browser on this device. Accounts keep each person's data separate, but they do not encrypt it.</p>
+    <p class="footnote">Predictions are estimates based on averages. They are not medical advice and not a method of birth control. Everything is stored only in this browser on this device. Each account's people, dates and settings are encrypted with its passcode; the username is not.</p>
   </main>
 
   <script src="app.js"></script>
